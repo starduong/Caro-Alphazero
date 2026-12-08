@@ -4,6 +4,12 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Caro AlphaZero · 15×15</title>
+<script>
+  // Trên Hugging Face (Space tĩnh) không đặt được header COOP/COEP -> dùng service worker để bật
+  // "cross-origin isolation", nhờ đó ONNX Runtime chạy WASM đa luồng (nhanh ~2x).
+  window.coi = { shouldRegister: () => location.hostname.endsWith("hf.space"), coepCredentialless: () => true, quiet: true };
+</script>
+<script src="coi-serviceworker.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" />
@@ -109,6 +115,9 @@
 
   /* thanh trạng thái dưới bàn cờ */
   .turnbar { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 16px; color: var(--muted); font-size: 14px; min-height: 26px; }
+  .prog { width: 120px; height: 6px; border-radius: 999px; background: rgba(255,255,255,.1); overflow: hidden; }
+  .prog i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .2s; }
+  a.badge { text-decoration: none; color: #ffd166; border-color: rgba(255,209,102,.35); }
   .dots { display: inline-flex; gap: 4px; }
   .dots span { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-2); animation: bounce 1s infinite; }
   .dots span:nth-child(2) { animation-delay: .15s; } .dots span:nth-child(3) { animation-delay: .3s; }
@@ -198,6 +207,8 @@
     <div class="badges">
       <span class="badge"><b>15×15</b> · 5 quân thắng</span>
       <span class="badge" id="netBadge">ResNet <b>19</b> block</span>
+      <span class="badge" id="rtBadge" hidden></span>
+      <a class="badge" id="fastLink" target="_blank" rel="noopener" hidden>⚡ Mở riêng để AI nhanh hơn</a>
     </div>
   </header>
 
@@ -291,7 +302,6 @@
 </div>
 <div class="toast" id="toast"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <script src="engine.js"></script>
 <script>
 const N = 15, COLS = "ABCDEFGHIJKLMNO";
@@ -381,7 +391,7 @@ function render() {
   $("tgHeat").classList.toggle("on", S.heat); $("tgCoord").classList.toggle("on", S.coord);
 
   $("turnbar").innerHTML = S.over ? (S.winner === 0 ? "Hoà" : S.winner === S.human ? "🏆 Bạn đã thắng" : "AlphaZero đã thắng")
-    : S.busy ? `<div class="dots"><span></span><span></span><span></span></div> AlphaZero đang suy nghĩ…`
+    : S.busy ? `<div class="dots"><span></span><span></span><span></span></div> AlphaZero đang suy nghĩ…${MODE === "browser" ? '<div class="prog"><i id="progBar"></i></div>' : ""}`
     : toPlay() === S.human ? "Tới lượt bạn" : "";
 }
 
@@ -396,7 +406,7 @@ function setEval(youProb) {
 let MODE = "server";
 async function api(path, body) {
   if (MODE === "browser") {
-    if (path === "/api/move") return Engine.move(body.moves, body.level);
+    if (path === "/api/move") return Engine.move(body.moves, body.level, body.onProgress);
     if (path === "/api/hint") return Engine.hint(body.moves);
     if (path === "/api/status") return Engine.status(body.moves);
   }
@@ -408,13 +418,14 @@ async function api(path, body) {
 async function aiMove() {
   S.busy = true; S.hintMove = null; render();
   try {
-    const res = await api("/api/move", { moves: S.moves, level: S.level });
+    const onProgress = (f) => { const el = $("progBar"); if (el) el.style.width = Math.round(f * 100) + "%"; };
+    const res = await api("/api/move", { moves: S.moves, level: S.level, onProgress });
     if (res.move !== null) {
       S.moves.push(res.move);
       S.dist = res.dist;
       setEval((1 - res.ai_value) / 2);
       $("stTime").textContent = (res.think_ms / 1000).toFixed(1) + "s";
-      $("stSims").textContent = res.playouts || "0";
+      $("stSims").textContent = res.forced ? "bắt buộc" : (res.playouts || "0");
     }
     applyStatus(res);
   } catch (e) { toast("Lỗi server: " + e.message); }
@@ -495,6 +506,14 @@ $("mAgain").onclick = newGame; $("mClose").onclick = hideModal;
 $("tgHeat").onclick = () => { S.heat = !S.heat; render(); };
 $("tgCoord").onclick = () => { S.coord = !S.coord; render(); };
 
+function loadScript(src) {
+  return new Promise((ok, fail) => {
+    const el = document.createElement("script");
+    el.src = src; el.onload = ok; el.onerror = () => fail(new Error("không tải được " + src));
+    document.head.appendChild(el);
+  });
+}
+
 async function boot() {
   // Khôi phục ván từ URL (#112,113,...) -> F5 không mất ván, và có thể gửi link thế cờ cho bạn bè.
   // ?heat=1 bật sẵn heatmap. (Đọc TRƯỚC lần render đầu, vì render() ghi đè hash.)
@@ -510,8 +529,18 @@ async function boot() {
     info = await r.json();
   } catch {
     MODE = "browser";
-    try { info = await Engine.init("model.onnx"); }
-    catch (e) { $("turnbar").textContent = "Không tải được model: " + e.message; return; }
+    try {
+      // Có GPU (WebGPU) thì nạp bản ORT hỗ trợ WebGPU, không thì bản WASM nhẹ hơn.
+      const adapter = "gpu" in navigator ? await navigator.gpu.requestAdapter().catch(() => null) : null;
+      await loadScript(`https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/${adapter ? "ort.webgpu.min.js" : "ort.min.js"}`);
+      info = await Engine.init("model.onnx", adapter ? "model_b8.onnx" : null);
+    } catch (e) { $("turnbar").textContent = "Không tải được model: " + (e.message || e); return; }
+    $("rtBadge").hidden = false; $("rtBadge").innerHTML = `AI chạy trên máy bạn · <b>${info.backend}</b>`;
+    const slow = info.backend.startsWith("WASM ×1");
+    // Đang nằm trong khung (trang Space của HF) nên không bật được đa luồng -> gợi ý mở trang riêng
+    if (slow && window.self !== window.top) { $("fastLink").hidden = false; $("fastLink").href = location.href; }
+    // Máy chậm và người chơi chưa từng chọn mức -> mặc định "Vừa" cho đỡ phải chờ
+    if (slow && !localStorage.getItem("level")) S.level = "medium";
   }
   $("netBadge").innerHTML = `ResNet <b>${info.blocks}</b> block × <b>${info.channels}</b>`;
   S.busy = false;

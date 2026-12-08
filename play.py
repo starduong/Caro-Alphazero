@@ -12,6 +12,7 @@ import argparse
 import os
 import threading
 import time
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -39,6 +40,28 @@ def get_net() -> NetWrapper:
     return _net
 
 
+# Tái sử dụng cây tìm kiếm giữa các nước: sau khi AI đi, lưu cây con (gốc = thế cờ sau nước AI).
+# Khi người chơi đi tiếp, ta bước xuống thêm 1 tầng -> các lượt thăm đã có được dùng lại.
+# Server không lưu trạng thái người chơi, nên tra cứu theo chuỗi nước đi (LRU nhỏ, nhiều ván cùng lúc vẫn ổn).
+_trees: "OrderedDict[tuple, MCTS]" = OrderedDict()
+MAX_TREES = 32
+
+
+def _get_tree(net: NetWrapper, moves: list[int]) -> MCTS:
+    key = tuple(moves[:-1])
+    mcts = _trees.pop(key, None) if moves else None
+    if mcts is None:
+        return MCTS(net, net.cfg.mcts)
+    mcts.update_with_move(moves[-1])      # nếu nhánh chưa từng được mở thì tự về cây rỗng
+    return mcts
+
+
+def _put_tree(moves: list[int], mcts: MCTS):
+    _trees[tuple(moves)] = mcts
+    while len(_trees) > MAX_TREES:
+        _trees.popitem(last=False)
+
+
 def think(moves: list[int], level: str) -> dict:
     """Trả về nước đi của AI cho vị trí sau `moves`, kèm phân tích."""
     net = get_net()
@@ -47,24 +70,36 @@ def think(moves: list[int], level: str) -> dict:
         return {"move": None, **status(board)}
     n_playout = LEVELS.get(level, LEVELS["hard"])
     t = time.time()
+    playouts = 0
     with _lock:
-        probs, values = net.predict(board.encode()[None], board.legal_mask()[None])
-        prior, value = probs[0], float(values[0])
-        if n_playout == 0:
-            dist = prior
-            move = int(np.argmax(prior))
+        forced = board.forced_move()
+        if forced is not None:
+            # thắng ngay / bắt buộc chặn: trả lời tức thì
+            move = forced
+            dist = np.zeros(board.n * board.n); dist[move] = 1.0
+            value = 1.0 if board.is_winning_move(move, board.to_play) else float(
+                net.predict(board.encode()[None], board.legal_mask()[None])[1][0])
+        elif n_playout == 0:
+            probs, values = net.predict(board.encode()[None], board.legal_mask()[None])
+            dist, value = probs[0], float(values[0])
+            move = int(np.argmax(dist))
         else:
-            mcts = MCTS(net, net.cfg.mcts)
+            mcts = _get_tree(net, moves)
+            reused = int(mcts.root.N.sum()) if mcts.root.expanded else 0
             visits = mcts.search(board, n_playout)
+            playouts = int(visits.sum()) - reused       # số lượt mô phỏng thực sự chạy lần này
             dist = visits / visits.sum()
             move = int(np.argmax(visits))
             value = mcts.root_value()
+            mcts.update_with_move(move)
+            _put_tree(moves + [move], mcts)
     board.play(move)
     return {
         "move": move,
         "ai_value": value,                          # ∈[-1,1], góc nhìn AI (trước khi đi)
         "dist": np.round(dist, 4).tolist(),         # phân phối AI cân nhắc (heatmap)
-        "playouts": n_playout,
+        "playouts": playouts,
+        "forced": forced is not None,
         "think_ms": int((time.time() - t) * 1000),
         **status(board),
     }

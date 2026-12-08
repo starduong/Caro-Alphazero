@@ -85,6 +85,46 @@ class Board:
                 return sorted(x * n + y for x, y in cells)
         return []
 
+    def is_winning_move(self, move: int, player: int) -> bool:
+        """Nếu `player` đặt quân vào ô trống `move` thì có tạo thành hàng thắng không? (không đổi bàn cờ)"""
+        r, c = divmod(int(move), self.n)
+        if self.stones[r, c] != 0:
+            return False
+        self.stones[r, c] = player
+        try:
+            return bool(self._check_win(r, c))
+        finally:
+            self.stones[r, c] = 0
+
+    def forced_move(self) -> int | None:
+        """
+        Nước "bắt buộc" không cần suy nghĩ:
+          1. đi vào là thắng ngay -> đi luôn
+          2. đối thủ sắp thắng ngay ở 1 ô -> phải chặn
+        Đây KHÔNG phải một phần của AlphaZero (MCTS tự tìm ra các nước này), chỉ là đường tắt để AI
+        trả lời tức thì thay vì tốn vài trăm lượt mô phỏng cho một nước hiển nhiên.
+        """
+        if len(self.moves) < 2 * self.cfg.n_in_row - 3:      # chưa đủ quân để ai có 4 con
+            return None
+        # chỉ xét ô trống nằm cạnh (bán kính 1) một quân bất kỳ
+        occ = self.stones != 0
+        near = np.zeros_like(occ)
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                shifted = np.zeros_like(occ)
+                shifted[max(dr, 0):self.n + min(dr, 0), max(dc, 0):self.n + min(dc, 0)] = \
+                    occ[max(-dr, 0):self.n + min(-dr, 0), max(-dc, 0):self.n + min(-dc, 0)]
+                near |= shifted
+        cand = np.flatnonzero((near & ~occ).ravel())
+        me = self.to_play
+        for m in cand:
+            if self.is_winning_move(m, me):
+                return int(m)
+        for m in cand:
+            if self.is_winning_move(m, -me):
+                return int(m)
+        return None
+
     # ------------------------------------------------------------------ mã hoá cho mạng
     def encode(self) -> np.ndarray:
         """

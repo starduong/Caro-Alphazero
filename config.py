@@ -47,6 +47,7 @@ class MCTSConfig:
     batch_size: int = 8           # số lá đánh giá cùng lúc trong 1 lần gọi mạng (virtual loss)
     virtual_loss: float = 1.0
     temp_moves: int = 12          # số nước đầu đi theo nhiệt độ tau=1 (khám phá), sau đó tau->0
+    early_stop: bool = True       # dừng tìm kiếm sớm khi nước tốt nhất đã chắc chắn (không dùng khi self-play)
 
 
 @dataclass

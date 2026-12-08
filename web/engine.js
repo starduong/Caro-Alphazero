@@ -71,11 +71,17 @@
   }
 
   // ------------------------------------------------------------------ mạng (ONNX Runtime Web)
-  let session = null;
+  let session = null, fixedBatch = 0;   // fixedBatch > 0: model batch cố định (bản WebGPU), đệm thêm bàn trống
   async function predict(boards) {
-    const B = boards.length, data = new Float32Array(B * PLANES * NN);
+    const B = boards.length, BB = fixedBatch ? Math.max(B, fixedBatch) : B;
+    if (fixedBatch && B > fixedBatch) {      // lớn hơn batch cố định -> chia nhỏ
+      const out = [];
+      for (let i = 0; i < B; i += fixedBatch) out.push(...await predict(boards.slice(i, i + fixedBatch)));
+      return out;
+    }
+    const data = new Float32Array(BB * PLANES * NN);
     boards.forEach((b, i) => b.encode(data, i * PLANES * NN));
-    const res = await session.run({ x: new ort.Tensor("float32", data, [B, PLANES, N, N]) });
+    const res = await session.run({ x: new ort.Tensor("float32", data, [BB, PLANES, N, N]) });
     const lp = res.log_p.data, v = res.v.data, out = [];
     for (let i = 0; i < B; i++) {
       const p = new Float32Array(NN); let s = 0;
@@ -109,11 +115,14 @@
     }
   }
 
-  async function search(rootBoard, nPlayout) {
-    const root = new Node();
-    const [r0] = await predict([rootBoard]);
-    root.expand(rootBoard.legalMoves(), r0.p);
-    let done = 0;
+  // Chạy MCTS tới khi gốc có tổng nPlayout lượt thăm (cây tái sử dụng thì tính cả lượt cũ).
+  // Dừng sớm khi nước dẫn đầu không thể bị vượt (giống mcts.py, early_stop).
+  async function search(rootBoard, root, nPlayout, onProgress) {
+    if (!root.expanded) {
+      const [r0] = await predict([rootBoard]);
+      root.expand(rootBoard.legalMoves(), r0.p);
+    }
+    let done = 0; for (const n of root.N) done += n;
     while (done < nPlayout) {
       const k = Math.min(BATCH, nPlayout - done), pending = [];
       for (let i = 0; i < k; i++) {
@@ -144,35 +153,123 @@
         }
       }
       done += k;
+      if (onProgress) onProgress(done / nPlayout);
+      if (root.N.length > 1) {                                             // dừng sớm
+        let b1 = 0, b2 = 0;
+        for (const n of root.N) { if (n > b1) { b2 = b1; b1 = n; } else if (n > b2) b2 = n; }
+        if (b1 - b2 > nPlayout - done) break;
+      }
     }
     const dist = new Float32Array(NN); let total = 0, wsum = 0;
     root.moves.forEach((m, a) => { dist[m] = root.N[a]; total += root.N[a]; wsum += root.W[a]; });
     for (let j = 0; j < NN; j++) dist[j] /= total;
-    return { dist, value: total > 0 ? wsum / total : r0.v };
+    return { dist, value: total > 0 ? wsum / total : 0, total };
+  }
+
+  // Nước bắt buộc (giống Board.forced_move trong game.py): thắng ngay, hoặc chặn đối thủ sắp thắng.
+  function forcedMove(board) {
+    if (board.moves.length < 7) return null;
+    const cand = [];
+    for (let m = 0; m < NN; m++) {
+      if (board.stones[m] !== 0) continue;
+      const r = Math.floor(m / N), c = m % N;
+      let near = false;
+      for (let dr = -1; dr <= 1 && !near; dr++)
+        for (let dc = -1; dc <= 1; dc++) {
+          const rr = r + dr, cc = c + dc;
+          if (rr >= 0 && rr < N && cc >= 0 && cc < N && board.stones[rr * N + cc] !== 0) { near = true; break; }
+        }
+      if (near) cand.push(m);
+    }
+    const wins = (m, p) => { board.stones[m] = p; const w = board.checkWin(m).length > 0; board.stones[m] = 0; return w; };
+    for (const m of cand) if (wins(m, board.toPlay)) return { move: m, win: true };
+    for (const m of cand) if (wins(m, -board.toPlay)) return { move: m, win: false };
+    return null;
+  }
+
+  // Tái sử dụng cây giữa các nước: lưu cây con sau nước của AI, khi người chơi đi thì bước xuống 1 tầng.
+  let saved = null;   // { key: "chuỗi nước đi", root: Node }
+  function getTree(moves) {
+    if (saved && moves.length && saved.key === moves.slice(0, -1).join(",")) {
+      const root = saved.root; saved = null;
+      if (root.expanded) {
+        const a = root.moves.indexOf(moves[moves.length - 1]);
+        if (a >= 0 && root.children.has(a)) return root.children.get(a);
+      }
+    }
+    return new Node();
+  }
+  function keepTree(moves, root, move) {
+    const a = root.moves.indexOf(move);
+    saved = a >= 0 && root.children.has(a) ? { key: moves.concat([move]).join(","), root: root.children.get(a) } : null;
   }
 
   const argmax = (arr) => { let b = 0; for (let i = 1; i < arr.length; i++) if (arr[i] > arr[b]) b = i; return b; };
   const status = (board) => ({ winner: board.winner, win_line: board.winLine, to_play: board.toPlay });
 
+  // Tạo session với 1 backend, kiểm tra kết quả đúng (so với giá trị PyTorch trên bàn trống) và đo tốc độ.
+  // Kiểm tra 2 thế cờ trong CÙNG 1 batch với kết quả PyTorch (bắt được lỗi kiểu "batch > 1 tính sai").
+  async function tryBackend(model, ep, batch) {
+    const t0 = performance.now();
+    const s = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: "all" });
+    session = s; fixedBatch = batch;
+    const [r1, r2] = await predict([new Board(), Board.fromMoves([112, 113])]);
+    const ok = argmax(r1.p) === 112 && Math.abs(r1.v - 0.7385) < 0.02 &&
+               argmax(r2.p) === 128 && Math.abs(r2.p[128] - 0.3894) < 0.02 && Math.abs(r2.v - 0.7638) < 0.02;
+    if (!ok) throw new Error(ep + " cho kết quả sai");
+    const boards = Array.from({ length: BATCH }, () => Board.fromMoves([112, 113, 97]));
+    await predict(boards);
+    const t = performance.now(); await predict(boards); await predict(boards);
+    return { session: s, batch, ms: (performance.now() - t) / 2, load: performance.now() - t0 };
+  }
+
   window.Engine = {
-    async init(url) {
-      // đa luồng WASM chỉ chạy khi trang được "cross-origin isolated", nếu không thì 1 luồng
+    backend: "",
+    // model: model batch động (WASM). gpuModel: model batch cố định 8 (WebGPU), chỉ tải khi máy có WebGPU.
+    async init(model, gpuModel) {
+      // Đa luồng WASM chỉ dùng được khi trang "cross-origin isolated" (coi-serviceworker.js lo việc này).
       ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
-      session = await ort.InferenceSession.create(url, { executionProviders: ["wasm"] });
-      return { board_size: N, levels: LEVELS, blocks: 19, channels: 64 };
+      const load = async (m) => typeof m === "string" ? new Uint8Array(await (await fetch(m)).arrayBuffer()) : m;
+      const cands = [];
+      if (gpuModel && "gpu" in navigator && ort.env.webgpu !== undefined) cands.push(["webgpu", gpuModel, BATCH]);
+      cands.push(["wasm", model, 0]);
+      let best = null;
+      for (const [ep, m, batch] of cands) {
+        try {
+          const r = await tryBackend(await load(m), ep, batch);
+          console.log(`[engine] ${ep}: ${r.ms.toFixed(0)} ms / batch ${BATCH}`);
+          if (!best || r.ms < best.ms) best = { ...r, ep };
+        } catch (e) { console.warn(`[engine] bỏ qua ${ep}:`, e.message || e); }
+      }
+      if (!best) throw new Error("không khởi tạo được ONNX Runtime");
+      session = best.session; fixedBatch = best.batch;
+      this.backend = best.ep === "wasm" ? `WASM ×${ort.env.wasm.numThreads} luồng` : "WebGPU";
+      return { board_size: N, levels: LEVELS, blocks: 19, channels: 64, backend: this.backend };
     },
     status(moves) { return status(Board.fromMoves(moves)); },
-    async move(moves, level) {
+    async move(moves, level, onProgress) {
       const board = Board.fromMoves(moves);
       if (board.winner !== null) return { move: null, ...status(board) };
       const n = LEVELS[level] ?? LEVELS.hard, t = performance.now();
-      let dist, value;
-      if (n === 0) { const [r] = await predict([board]); dist = r.p; value = r.v; }
-      else ({ dist, value } = await search(board, n));
-      const move = argmax(dist);
+      let dist, value, move, playouts = 0;
+      const forced = forcedMove(board);
+      if (forced) {                                         // thắng ngay / bắt buộc chặn: trả lời tức thì
+        move = forced.move; dist = new Float32Array(NN); dist[move] = 1;
+        value = forced.win ? 1 : (await predict([board]))[0].v;
+        saved = null;
+      } else if (n === 0) {
+        const [r] = await predict([board]); dist = r.p; value = r.v; move = argmax(dist);
+      } else {
+        const root = getTree(moves);
+        let reused = 0; if (root.expanded) for (const x of root.N) reused += x;
+        const res = await search(board, root, n, onProgress);
+        ({ dist, value } = res); playouts = res.total - reused;
+        move = argmax(dist);
+        keepTree(moves, root, move);
+      }
       board.play(move);
       return { move, ai_value: value, dist: Array.from(dist, (x) => Math.round(x * 1e4) / 1e4),
-               playouts: n, think_ms: Math.round(performance.now() - t), ...status(board) };
+               playouts, forced: !!forced, think_ms: Math.round(performance.now() - t), ...status(board) };
     },
     async hint(moves) {
       const board = Board.fromMoves(moves);

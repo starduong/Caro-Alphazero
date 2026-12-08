@@ -35,7 +35,9 @@ caro-alphazero/
 ├── web/
 │   ├── index.html     # giao diện chơi (HTML/CSS/JS thuần)
 │   ├── engine.js      # bản JS của game.py + mcts.py: AI chạy ngay trong trình duyệt
-│   └── model.onnx     # model đã export sang ONNX cho trình duyệt
+│   ├── model.onnx     # model ONNX batch động (WASM/CPU)
+│   ├── model_b8.onnx  # model ONNX batch cố định 8 (WebGPU)
+│   └── coi-serviceworker.js  # bật đa luồng WASM trên Space tĩnh (MIT, Guido Zuidhof)
 ├── models/
 │   ├── caro15_alphazero.pt   # model public 15x15 đã chuyển sang PyTorch (6.7 MB)
 │   └── MODEL_CARD.md
@@ -86,6 +88,23 @@ python train.py --init models/caro15_alphazero.pt
 5. **`selfplay.py`**: mỗi nước sinh 1 mẫu `(s, π, z)`, với π là phân phối lượt thăm MCTS, z là kết quả ván.
 6. **`train.py`**: loss = `(z − v)² − πᵀ log p + c‖θ‖²`, đúng như paper AlphaGo Zero.
 7. **`evaluate.py`**: arena đổi màu luân phiên, quy tỉ lệ điểm ra chênh lệch Elo.
+
+## Tốc độ (mức "Khó", trung bình mỗi nước của AI)
+
+| Nơi chạy | Trước tối ưu | Sau tối ưu |
+|---|---|---|
+| `python play.py` (PyTorch CPU) | 1.4 s | **0.76 s** |
+| Trình duyệt, WASM 1 luồng (Space trong khung HF) | 7.4 s | **3.8 s** |
+| Trình duyệt, WASM 4 luồng (mở link Space riêng) | – | **1.9 s** |
+| Trình duyệt, WebGPU | – | **0.8 s** |
+
+Các kỹ thuật dùng (xem `mcts.py`, `play.py`, `web/engine.js`):
+- **Nước bắt buộc**: thắng ngay hoặc phải chặn 5 thì đi luôn, không cần tìm kiếm (`Board.forced_move`).
+- **Dừng sớm**: khi nước dẫn đầu hơn nước thứ hai nhiều hơn số lượt mô phỏng còn lại thì dừng (không dùng khi self-play).
+- **Tái sử dụng cây**: cây con sau nước của AI được giữ lại cho lượt tiếp theo.
+- **FPU**: nhánh chưa thăm được gán Q = giá trị trung bình của nút, thay vì 0.
+- **Trình duyệt**: tự chọn WebGPU hoặc WASM, mỗi backend được kiểm tra đúng kết quả trước khi dùng.
+  Đa luồng được bật bằng service worker. Đã thử lượng tử hoá int8 (nhanh 1.7×) nhưng thua bản fp32 3–7, nên không dùng.
 
 ## Về model đã train sẵn
 

@@ -61,19 +61,34 @@ class MCTS:
         self.root = Node()
 
     # ------------------------------------------------------------------ API chính
-    def search(self, board: Board, n_playout: int | None = None) -> np.ndarray:
-        """Chạy MCTS từ `board`, trả về số lần thăm cho mọi ô (mảng N*N)."""
+    def search(self, board: Board, n_playout: int | None = None, early_stop: bool | None = None,
+               on_progress=None) -> np.ndarray:
+        """
+        Chạy MCTS từ `board` cho tới khi gốc có tổng `n_playout` lượt thăm, trả về số lần thăm mọi ô (N*N).
+        - Nếu cây được tái sử dụng (update_with_move), các lượt thăm cũ được tính luôn -> đỡ tốn thời gian.
+        - early_stop: dừng sớm khi nước nhiều lượt thăm nhất không thể bị vượt nữa
+          (khoảng cách với nước thứ 2 > số lượt còn lại). Mặc định bật, trừ khi self-play
+          (self-play cần phân phối π đầy đủ để làm nhãn train).
+        """
         n_playout = n_playout or self.cfg.n_playout
+        if early_stop is None:
+            early_stop = self.cfg.early_stop and not self.self_play
         if not self.root.expanded:
             self._evaluate_and_expand([(self.root, board)])
         if self.self_play:
             self._add_dirichlet_noise(self.root)
 
-        done = 0
+        done = int(self.root.N.sum())
         while done < n_playout:
             k = min(self.cfg.batch_size, n_playout - done)
             self._run_batch(board, k)
             done += k
+            if on_progress:
+                on_progress(done / n_playout)
+            if early_stop and len(self.root.N) > 1:
+                top2 = np.partition(self.root.N, -2)[-2:]
+                if top2[1] - top2[0] > n_playout - done:
+                    break
 
         visits = np.zeros(board.n * board.n, dtype=np.float64)
         visits[self.root.moves] = self.root.N
