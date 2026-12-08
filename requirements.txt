@@ -1,0 +1,6 @@
+# PyTorch bản CPU (nhẹ hơn nhiều, đủ cho chơi & train nhỏ). Có GPU thì cài torch theo hướng dẫn pytorch.org
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.1
+numpy>=1.24
+fastapi>=0.110
+uvicorn>=0.27

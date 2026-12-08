@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+_download/
+checkpoints/
+.venv/
+.github/modernize/
