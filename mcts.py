@@ -43,7 +43,11 @@ class Node:
 
     def select(self, c_puct: float) -> int:
         total = self.N.sum()
-        q = np.divide(self.W, self.N, out=np.zeros_like(self.W), where=self.N > 0)
+        # FPU (First Play Urgency): nhánh chưa thăm được gán Q = giá trị trung bình hiện tại của nút,
+        # thay vì 0. Nếu để 0, ở thế đang thua (Q các nhánh đã thăm ≈ -0.9) mọi nước vớ vẩn chưa thăm
+        # đều trông "tốt hơn" -> MCTS phí lượt mô phỏng vào chúng.
+        fpu = self.W.sum() / total if total > 0 else 0.0
+        q = np.divide(self.W, self.N, out=np.full_like(self.W, fpu), where=self.N > 0)
         u = c_puct * self.P * math.sqrt(total + 1e-8) / (1.0 + self.N)
         return int(np.argmax(q + u))
 

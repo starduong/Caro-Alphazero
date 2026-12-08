@@ -278,7 +278,7 @@
   <footer>
     Model: AlphaZero ResNet 19 block × 64 filter, train sẵn trên bàn 15×15 bởi
     <a href="https://github.com/initial-h/AlphaZero_Gomoku_MPI" target="_blank" rel="noopener">initial-h/AlphaZero_Gomoku_MPI</a>,
-    chuyển sang PyTorch.<br/>"Suy nghĩ của AI" = phân phối số lần thăm của MCTS (hoặc policy của mạng ở mức Dễ).
+    chuyển sang PyTorch / ONNX.<br/>"Suy nghĩ của AI" = phân phối số lần thăm của MCTS (hoặc policy của mạng ở mức Dễ).
   </footer>
 </div>
 
@@ -291,6 +291,8 @@
 </div>
 <div class="toast" id="toast"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script src="engine.js"></script>
 <script>
 const N = 15, COLS = "ABCDEFGHIJKLMNO";
 const $ = (id) => document.getElementById(id);
@@ -389,7 +391,15 @@ function setEval(youProb) {
 }
 
 // ---------- gọi API ----------
+// 2 chế độ: "server" (chạy play.py, AI tính bằng PyTorch) hoặc "browser" (Space tĩnh,
+// AI chạy ngay trong trình duyệt bằng ONNX Runtime Web — xem engine.js).
+let MODE = "server";
 async function api(path, body) {
+  if (MODE === "browser") {
+    if (path === "/api/move") return Engine.move(body.moves, body.level);
+    if (path === "/api/hint") return Engine.hint(body.moves);
+    if (path === "/api/status") return Engine.status(body.moves);
+  }
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
@@ -485,20 +495,36 @@ $("mAgain").onclick = newGame; $("mClose").onclick = hideModal;
 $("tgHeat").onclick = () => { S.heat = !S.heat; render(); };
 $("tgCoord").onclick = () => { S.coord = !S.coord; render(); };
 
-buildBoard();
-fetch("/api/info").then((r) => r.json()).then((i) => { $("netBadge").innerHTML = `ResNet <b>${i.blocks}</b> block × <b>${i.channels}</b>`; }).catch(() => {});
-// Khôi phục ván từ URL (#112,113,...) -> F5 không mất ván, và có thể gửi link thế cờ cho bạn bè.
-// ?heat=1 bật sẵn heatmap.
-if (new URLSearchParams(location.search).get("heat") === "1") S.heat = true;
-const saved = location.hash.slice(1).split(",").filter((x) => x !== "").map(Number);
-if (saved.length && saved.every((m) => Number.isInteger(m) && m >= 0 && m < N * N)) {
-  S.human = S.nextHuman; S.moves = saved;
-  api("/api/status", { moves: saved }).then((res) => {
-    applyStatus(res, false); render();
-    if (!S.over && toPlay() !== S.human) aiMove();
-  }).catch((e) => { toast("Thế cờ trong link không hợp lệ"); newGame(); });
-  render();
-} else newGame();
+async function boot() {
+  // Khôi phục ván từ URL (#112,113,...) -> F5 không mất ván, và có thể gửi link thế cờ cho bạn bè.
+  // ?heat=1 bật sẵn heatmap. (Đọc TRƯỚC lần render đầu, vì render() ghi đè hash.)
+  if (new URLSearchParams(location.search).get("heat") === "1") S.heat = true;
+  const saved = location.hash.slice(1).split(",").filter((x) => x !== "").map(Number);
+  buildBoard();
+  S.busy = true; render();
+  $("turnbar").textContent = "Đang tải model…";
+  let info;
+  try {
+    const r = await fetch("/api/info");
+    if (!r.ok) throw new Error();
+    info = await r.json();
+  } catch {
+    MODE = "browser";
+    try { info = await Engine.init("model.onnx"); }
+    catch (e) { $("turnbar").textContent = "Không tải được model: " + e.message; return; }
+  }
+  $("netBadge").innerHTML = `ResNet <b>${info.blocks}</b> block × <b>${info.channels}</b>`;
+  S.busy = false;
+
+  if (saved.length && saved.every((m) => Number.isInteger(m) && m >= 0 && m < N * N)) {
+    S.human = S.nextHuman; S.moves = saved;
+    try {
+      applyStatus(await api("/api/status", { moves: saved }), false); render();
+      if (!S.over && toPlay() !== S.human) aiMove();
+    } catch { toast("Thế cờ trong link không hợp lệ"); newGame(); }
+  } else newGame();
+}
+boot();
 </script>
 </body>
 </html>

@@ -3,8 +3,8 @@ title: Caro AlphaZero
 emoji: ⚫
 colorFrom: indigo
 colorTo: blue
-sdk: docker
-app_port: 7860
+sdk: static
+app_file: web/index.html
 pinned: false
 short_description: Chơi caro 15x15 với AI AlphaZero (ResNet + MCTS)
 ---
@@ -12,6 +12,10 @@ short_description: Chơi caro 15x15 với AI AlphaZero (ResNet + MCTS)
 # Caro AlphaZero 15×15
 
 Cài đặt AlphaZero cho caro (gomoku), viết bằng PyTorch để **đọc hiểu và thử nghiệm**.
+
+- Chơi ngay: https://huggingface.co/spaces/star092304/caro-alphazero
+- Model: https://huggingface.co/star092304/caro15-alphazero
+- Mã nguồn: https://github.com/starduong/Caro-Alphazero
 Dự án kèm một **model public đã train sẵn trên bàn 15×15**, chuyển từ TensorFlow sang PyTorch,
 và một giao diện web để chơi với AI, deploy được lên Hugging Face Spaces.
 
@@ -28,13 +32,17 @@ caro-alphazero/
 ├── evaluate.py        # đấu giữa các model, đấu với bot heuristic, tính Elo
 ├── bots/heuristic.py  # bot chấm điểm đơn giản làm mốc so sánh
 ├── play.py            # server web (FastAPI) + chơi trên terminal
-├── web/index.html     # giao diện chơi (HTML/CSS/JS thuần)
+├── web/
+│   ├── index.html     # giao diện chơi (HTML/CSS/JS thuần)
+│   ├── engine.js      # bản JS của game.py + mcts.py: AI chạy ngay trong trình duyệt
+│   └── model.onnx     # model đã export sang ONNX cho trình duyệt
 ├── models/
 │   ├── caro15_alphazero.pt   # model public 15x15 đã chuyển sang PyTorch (6.7 MB)
 │   └── MODEL_CARD.md
 ├── tools/
 │   ├── tf_ckpt_reader.py      # đọc checkpoint TensorFlow KHÔNG cần cài TensorFlow
 │   ├── convert_tf_to_torch.py # chuyển trọng số TF -> PyTorch
+│   ├── export_onnx.py         # PyTorch -> ONNX (cho web/model.onnx)
 │   └── deploy_hf.py           # đăng Space + model lên Hugging Face
 ├── Dockerfile, requirements.txt   # cho Hugging Face Spaces
 ```
@@ -96,4 +104,7 @@ huggingface-cli login
 python tools/deploy_hf.py --space <user>/caro-alphazero --model-repo <user>/caro15-alphazero
 ```
 
-Space dùng Docker (xem `Dockerfile`) và chạy được trên gói CPU miễn phí. Mức "Khó" (200 playout) mất khoảng 3–6 giây mỗi nước.
+Space là loại **Static** (miễn phí): HF chỉ phục vụ file tĩnh trong `web/`, còn AI (mạng ONNX + MCTS viết bằng JS)
+chạy ngay trên máy người chơi qua ONNX Runtime Web. Khi chạy local bằng `python play.py`, giao diện tự nhận ra
+có server và dùng PyTorch thay cho JS.
+`Dockerfile` vẫn giữ lại để chạy bằng Docker, hoặc dùng cho Docker Space nếu tài khoản có gói PRO.

@@ -89,6 +89,7 @@ def status(board: Board) -> dict:
 def create_app():
     from fastapi import FastAPI, HTTPException
     from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel
 
     app = FastAPI(title="Caro AlphaZero")
@@ -129,6 +130,8 @@ def create_app():
         except ValueError as e:
             raise HTTPException(400, str(e))
 
+    # các file tĩnh khác trong web/ (engine.js, model.onnx) — đặt SAU các route /api
+    app.mount("/", StaticFiles(directory=web), name="web")
     return app
 
 
